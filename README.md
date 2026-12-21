@@ -1,293 +1,162 @@
 # JTI-extract
 
-从 Swabian TimeTagger 的 `.ttbin` 原始时间标签直接生成 JTI（joint time-intensity，符合时间矩阵）。
-只做全局坐标校准：全局 B 通道延时补偿 + 全局 residual-delay window 配对 + 非循环、edge-guarded 分箱，
-输出绝对计数矩阵。不做 per-tooth ROI 筛选、不分配 peak_id、不做 comb line 重排、不做背景扣除。
+从 Swabian TimeTagger 的 `.ttbin` 原始时间标签提取 **raw-aligned JTI 矩阵**。
 
-当前版本：**0.4.0**（新增：`--peaks-csv` 变为可选；只给 `.ttbin` 即可用两路时间标签互相关自动确定延时）。
+整个程序只做五件事：
 
----
+1. 从 `.ttbin` 读取 A、B 两个通道的光子时间标签（整数 ps）；
+2. 确定并应用一个全局 B 通道延时 `tau_align_ps`；
+3. 用全局 residual-delay 窗口 `[delay_min_ps, delay_max_ps]` 配对；
+4. 只保留同一帧、且不落在帧边缘保护区的配对，直接累加绝对计数；
+5. 写出矩阵、residual 直方图、PNG 和 metadata；可选计算 Schmidt-like `K`。
 
-## 1. 环境要求
+不做 per-tooth ROI 筛选、不分配 peak id、不做多峰拆分、不做 comb line 重排、不做背景扣除。
 
-| 依赖 | 说明 |
-|---|---|
-| Python ≥ 3.9 | 本机实测 Python 3.12.12（Miniforge base） |
-| numpy | `pip install` 依赖里已包含 |
-| matplotlib | **只在画 PNG 时需要**，属于可选 extra `[plotting]`；缺失时会在写 PNG 那一步抛 `RuntimeError`（前面的矩阵已经算完，但整个运行仍算失败） |
-| Swabian TimeTagger Python API | 读取 `.ttbin` 必需，由 Swabian 的 Time Tagger 安装包提供，**不在 PyPI 上** |
-| pytest | 跑测试时需要（可选 extra `[dev]`） |
+## 安装
 
-TimeTagger API 的位置（Windows 实测）：
-`C:\Program Files\Swabian Instruments\Time Tagger\driver\python`。
-安装器一般会把它写进系统 `PYTHONPATH`；若没有，运行时手动前置：
-
-```bat
-set PYTHONPATH=C:\Program Files\Swabian Instruments\Time Tagger\driver\python;%PYTHONPATH%
-```
-
-自检：
-
-```bat
-python -c "import numpy, TimeTagger; print('ok')"
-python -c "import matplotlib; print('matplotlib', matplotlib.__version__)"
-```
-
----
-
-## 2. 安装
-
-```bat
-cd /d D:\Code\JTI提取
-python -m pip install -e ".[plotting]"
-```
-
-三个容易踩的点：
-
-1. **必须带 `[plotting]`**，否则 matplotlib 不会被安装，PNG 输出会失败。
-2. 这条命令会把本机以前指向旧 checkout（例如 `D:\Code\JTI_extract_clean`）的 editable 安装**替换掉**；
-   在没装之前，只有**仓库根目录**能用 `python -m jti_extract.cli.raw_aligned`（根目录有一个
-   `jti_extract/__init__.py` dev shim，把包路径指到 `src/jti_extract`）。离开仓库根目录会 import 到旧代码。
-3. 装好后可用短命令 `jti-raw-aligned`，等价于 `python -m jti_extract.cli.raw_aligned`。
-
----
-
-## 3. 一条命令：ttbin → JTI（推荐，自动定延时）
-
-```bat
-cd /d D:\Code\JTI提取
-python -m jti_extract.cli.raw_aligned ^
-  --ttbin "D:\Data\Raw Data\JTI计算\JTI计算\FP #1\ii-DF776.348-1_2026-08-07_161354.1.ttbin" ^
-  --raw-ch-a-id 1 --raw-ch-b-id 3 ^
-  --binwidth-ps 40 --dimensions 80 --guard-bins 2 ^
-  --compute-svd ^
-  --out jti_out\fp1_set1
-```
-
-（PowerShell 用单行，或用反引号续行；Git Bash 用反斜杠续行。）
-
-必须注意的两件事：
-
-- **`--ttbin` 指向 `.1.ttbin` 数据分片**，不要指向同目录下 0 字节的 `.ttbin` 占位文件。
-- **通道号必须和数据一致**：默认是 A=2 / B=3，而 FP #1 / FP #2（DF776.348）这批数据是 **A=1 / B=3**。
-  选错时程序会报 `No events found for channel A=.../B=...`，并列出该文件里实际存在的通道号。
-
-### 自动延时是怎么定出来的
-
-`--peaks-csv` 现在不是必填。不给它时，程序直接用 `.ttbin` 里的两路时间标签做（加窗）互相关：
-
-1. 对所有满足 `|t_B - t_A| <= 25000 ps` 的配对做 `Δt = t_B - t_A` 直方图（20 ps 分箱）——这就是两路
-   时间标签流的互相关，不需要任何外部峰表；
-2. 用 300 ps boxcar 平滑找到最亮的符合簇（300 ps 约等于一个典型 FP 腔 FSR / 梳齿簇尺度）。
-   boxcar 会把窄峰抹成平顶，代码用“平顶取中心”消除这个偏差，单 bin 峰再用抛物线插值到亚 bin；
-3. 以粗测峰为中心 ±300 ps 内改用 2 ps 细分箱，扣除环带背景后取该簇的**质心**，得到 `tau_align_ps`（整数 ps）；
-4. 应用全局校准 `t_B_corr = t_B - tau_align_ps`，之后才做帧坐标与分箱。
-
-终端会打印两行诊断（峰位与显著性），例如 FP #1 set1 全量实测：
-
-```text
-tau_align_ps = -119 ps (source: auto_correlation)
-  correlation: 32,998 A-B pairs within +/-25000 ps | coarse peak = -126.2 ps (20 ps bins, 28.2 sigma)
-  refined: centre of +/-300 ps cluster = -118.90 ps (2 ps bins, 39.8 sigma, used)
-```
-
-终端还会给出两类诊断：
-
-- **接近等高的多个相关峰**（梳齿/多模结构）会打印 `note: N near-equal correlation clusters ...`，
-  提示“延时是哪一簇”本身是一个模式选择，跨样本比较时建议固定 `--tau-align-ps`；
-- **统计量不足**（搜索窗内 A-B 配对 < 5000）或峰在搜索窗边缘、显著性 < 5σ 时打印 WARNING——
-  这时自动值可能锁到背景涨落上，请改用显式 `--tau-align-ps` 或 `--peaks-csv`。
-
-`--auto-delay-range` 也有保护：当实测残余峰不可信（配对数不足或显著性 < 5σ）时，它不会把窗口挪走，
-而是打印 WARNING 并保持以 0 ps 为中心。
-
-### 参数扫描/试跑
-
-先用小样本试参数（`--max-events` 限制读取的原始事件数；它同时是缓存 key 的一部分）：
-
-```bat
-python -m jti_extract.cli.raw_aligned --ttbin ... --max-events 200000 --out jti_out\trial
-```
-
----
-
-## 4. 什么时候仍然要给 peaks CSV 或显式 tau
-
-`tau_align_ps` 的解析优先级：
-
-`--tau-align-ps`（显式） > `--tau-auto` 或“没给 `--peaks-csv`”（互相关自动） > `--peaks-csv` 最亮峰。
-
-适用场景：
-
-| 场景 | 做法 |
-|---|---|
-| 复现历史结果 | FP #1 历史流程用 peaks CSV + 300 ps 平滑峰得到 `-130 ps`；自动值为 `-119 ps`（差 ~10 ps，小于一个 40 ps bin）。要复现就显式 `--tau-align-ps -130` |
-| 有物理约定的“选哪一簇” | 显式 `--tau-align-ps` |
-| 两通道几乎无符合 | 自动估计会报 `cannot calibrate the delay ... no A-B pairs`，改通道/加大搜索窗，或改用 peaks CSV |
-| 已有延时直方图 CSV | 直接把该 CSV 当 `--peaks-csv`（只要有 `delay_ps`、`counts` 两列） |
-
-```bat
-:: A) 用 peaks CSV 的最亮峰
-python -m jti_extract.cli.raw_aligned --ttbin ... --peaks-csv interchannel_delay_ch1_ch3.csv --out out\a
-
-:: B) 显式延时
-python -m jti_extract.cli.raw_aligned --ttbin ... --tau-align-ps -130 --out out\b
-
-:: C) 给了 peaks CSV 但仍想用互相关（对比用）
-python -m jti_extract.cli.raw_aligned --ttbin ... --peaks-csv ... --tau-auto --out out\c
-
-:: D) 让 residual 延时窗自动居中到实测残余峰（而不是 0 ps）
-python -m jti_extract.cli.raw_aligned --ttbin ... --auto-delay-range --delay-window-ps 900 --out out\d
-```
-
----
-
-## 5. 主要参数
-
-| 参数 | 默认 | 说明 |
-|---|---|---|
-| `--ttbin` | 必填 | `.1.ttbin` 文件路径 |
-| `--out` | 必填 | 输出目录 |
-| `--peaks-csv` | 可选 | `delay_ps`/`counts` 两列的峰表；只用于“最亮峰”定 tau |
-| `--tau-align-ps` | 无 | 显式 `tau_align_ps`（ps），优先级最高 |
-| `--tau-auto` | 关 | 即使给了 `--peaks-csv` 也强制用互相关定 tau |
-| `--tau-search-window-ps` | 25000 | 互相关搜索半窗（ps） |
-| `--tau-coarse-bin-ps` | 20 | 粗测直方图分箱（ps） |
-| `--tau-smooth-ps` | 300 | 粗测 boxcar 平滑宽度（ps），约取一个梳齿簇/FSR 尺度 |
-| `--tau-refine` / `--no-tau-refine` | 开 | 是否做细分箱质心精修 |
-| `--tau-refine-window-ps` | 300 | 精修质心窗口半宽（ps） |
-| `--tau-refine-bin-ps` | 2 | 精修分箱（ps） |
-| `--raw-ch-a-id` / `--raw-ch-b-id` | 2 / 3 | TimeTagger 逻辑通道号，必须与数据一致 |
-| `--binwidth-ps` | 20 | JTI bin 宽度（ps） |
-| `--dimensions` | 128 | JTI 维度 N；`frame_period = N × binwidth` |
-| `--guard-bins` | 2 | 帧边缘保护 bin 数 |
-| `--frame-origin-ps` | 0 | 帧原点（ps） |
-| `--delay-min-ps` / `--delay-max-ps` | 自动 | residual-delay 窗上下界（ps） |
-| `--delay-window-ps` | 无 | 半宽简写：窗 = ±W（配 `--auto-delay-range` 时为 中心±W） |
-| `--auto-delay-range` | 关 | 窗中心取实测残余峰而非 0 ps；实测峰不可信时自动退回 0 ps 并告警 |
-| `--max-events` | 无（全部） | 最多读取的原始事件数（试跑用） |
-| `--chunk-size` | 50000 | 流式配对块大小 |
-| `--compute-svd` | 关 | 额外计算 Schmidt-like K 并写 `summary.csv` |
-
-未显式给 delay 窗时，默认半宽 = `dimensions × binwidth_ps // 2 - guard_bins × binwidth_ps`。
-
-原理与坐标约定：
-
-- `t_B_corr = t_B - tau_align_ps`
-- `residual_tau = t_B_corr - t_A`，只保留 `delay_min <= residual_tau <= delay_max` 的配对（**有序 A-B 配对**，不去重）
-- 帧坐标 `frame = floor((t - frame_origin) / frame_period)`，只保留同帧配对
-- 帧内位置落在 `[guard_ps, frame_period - guard_ps)` 之外的事件对被剔除
-- `H[i, j]` 累加绝对计数，`i` = A 侧 bin、`j` = B 侧 bin（`H_raw_aligned.png` 的 x 轴为 Signal、y 轴为 Idler）
-
----
-
-## 6. 输出
-
-| 文件 | 内容 |
-|---|---|
-| `H_raw_aligned.csv` | JTI 矩阵（CSV，含行列索引） |
-| `H_raw_aligned.npz` | JTI 矩阵 + 元信息：`jti_counts`、`dimension`、`bin_width_ps`、`frame_origin_ps`、`tau_align_ps`、`delay_min_ps`、`delay_max_ps`、`guard_bins` |
-| `H_raw_aligned.png` | JTI 热图（viridis） |
-| `residual_tau_histogram.csv/png` | 配对后的 residual delay 直方图（主峰应落在 0 ps 附近） |
-| `raw_aligned_meta.json` | 完整 metadata（见下） |
-| `summary.csv` | 仅在 `--compute-svd` 时写出：K、purity、λ 权重等 |
-| `_tag_cache/tags_cache_ch{A}_ch{B}.npz` | 从 ttbin 读出的 A/B 时间标签缓存（几十 MB），**复用可免去重新解析 ttbin** |
-
-缓存 key = ttbin 绝对路径 + 文件大小 + mtime + 通道号 + `--max-events`。
-换输出目录、改 `--max-events`（包括从有值改成不传）都会导致重读 ttbin。
-
-`raw_aligned_meta.json` 关键字段：
-
-- `analysis_mode` / `pairing_mode` / `raw_noise_preserved`
-- `tau_align_ps`、`tau_align_source`（`explicit` / `auto_correlation` / `brightest_peak`）
-- `tau_auto`：自动估计诊断（`null` 表示没走自动估计）。含 `n_pairs`、`coarse`（`peak_ps`、`significance`、`at_search_edge`、`bin_ps`、`smooth_bins`）、
-  `refine`（`method`、`peak_ps`、`half_window_ps`、`bin_ps`、`significance`、`background_per_bin`）、`tau_align_ps_exact`、`refine_used`；
-  `coarse` 里还有 `near_equal_candidates`（接近等高的候选簇峰位）与 `n_near_equal`
-- `frame_origin_ps`、`binwidth_ps`、`dimension`、`frame_period_ps`、`guard_bins`
-- `delay_min_ps` / `delay_max_ps` / `delay_span_ps`、`delay_span_exceeds_frame_period`、`delay_window_center_ps`、`delay_range_auto_centered`
-- 计数守恒：`accepted_pairs_input = retained_in_jti + cross_frame_rejected + edge_rejected + invalid_bin`，
-  即 `count_balance_error == 0`
-- 对角线诊断：`weighted_mean_diag_offset_ps`、`weighted_std_diag_offset_ps`、`max_diag_offset_ps`
-- `--compute-svd` 时追加 `K_raw_aligned`、`purity`、`n_singular_values`、`singular_values`、`lambda_weights`
-
----
-
-## 7. 跑完怎么判断结果可信
-
-1. 终端 `tau_align_ps` 的 source 与显著性符合预期（自动估计 ≥5σ，且未触发 `at_search_edge`）；
-2. `residual_tau_histogram.png` 主峰在 0 ps 附近（明显偏移 = tau 没对准）；
-3. `raw_aligned_meta.json` 里 `count_balance_error == 0`，且 `cross_frame_rejected` 占比不异常高
-   （窗口宽于一个 frame period 时会告警 `delay_span_exceeds_frame_period`）；
-4. `H_raw_aligned.png` 主对角线清晰；不清晰时先查 A/B 通道是否接反、tau 是否合理；
-5. K 依赖 `binwidth` 与 `dimensions`，不同 frame period 的 K 不可直接比较。
-
----
-
-## 8. 批处理与参数扫描
+要求 Python ≥ 3.9、`numpy`；读取 `.ttbin` 还需要 Swabian 的 TimeTagger Python API（随 TimeTagger 安装，不在 PyPI 上）。
 
 ```bash
-python scripts/run_raw_aligned_scan.py          # binwidth × N 扫描（自动延时）
-python scripts/run_df776_dual_cavity.py         # DF776 双腔：延时分析→逐文件提取→归一化合并
+python -m pip install -e ".[plotting]"   # 生成 PNG 需要 matplotlib
+jti-raw-aligned --help
+python -m jti_extract --help              # 等价的模块入口
 ```
 
-多角度批量示例：
+`TimeTagger` 的 Python 目录通常会被安装器写进 `PYTHONPATH`。若 `import TimeTagger` 失败，把它的 `driver/python` 目录前置到 `PYTHONPATH` 再运行。没有 `[plotting]` 时计算仍会进行，但写 PNG 会报错并终止。
+
+跑测试只需要 `pytest` 和 `numpy`，不需要安装 TimeTagger：
 
 ```bash
-for angle in 90deg 135deg 180deg; do
-  python -m jti_extract.cli.raw_aligned \
-    --ttbin "data_$angle.1.ttbin" --raw-ch-a-id 1 --raw-ch-b-id 3 \
-    --binwidth-ps 40 --dimensions 80 --guard-bins 2 --compute-svd \
-    --out "jti_out/$angle"
-done
-```
-
----
-
-## 9. 测试
-
-```bat
-cd /d D:\Code\JTI提取
 python -m pytest -q
 ```
 
-当前 26 个测试全部通过，其中 `tests/test_auto_tau.py`（16 个）覆盖自动延时：已知延时的合成时间标签、
-直方图/峰值定位、显式值优先、peaks CSV 回退、`--tau-auto` 强制自动、接近等高簇的识别、
-低统计量/残余峰不可信的降级保护等。
+## 快速开始
 
----
-
-## 10. 项目结构
-
-```text
-src/jti_extract/cli/raw_aligned.py     主程序（唯一推荐的提取入口）
-src/jti_extract/cli/tdc_layer_scan.py  底层 .ttbin 读取 load_tags
-scripts/run_raw_aligned_scan.py        binwidth × N 参数扫描
-scripts/run_df776_dual_cavity.py       DF776 双腔一条龙（仍未提交）
-tests/                                 单元测试（含 test_auto_tau.py）
-docs/                                  文档（索引见下）
-archived/                              旧模式与诊断脚本（仅供参考）
-jti_extract/__init__.py                仓库根目录 dev shim（未安装也能 import）
+```bash
+jti-raw-aligned \
+  --ttbin "D:/Data/FP1/ii-DF776.348-1_2026-08-07_161354.1.ttbin" \
+  --raw-ch-a-id 1 --raw-ch-b-id 3 \
+  --binwidth-ps 40 --dimensions 80 --guard-bins 2 \
+  --compute-svd --out jti_out/fp1_set1
 ```
 
----
+也可以不安装直接运行：把仓库的 `src` 放到 `PYTHONPATH`，或先执行上面的 editable 安装。
 
-## 11. 文档
+- `--ttbin` 指向有数据的 `.1.ttbin` 分片，不要指向 0 字节的占位 `.ttbin`。
+- 通道号必须与采集一致；`--raw-ch-a-id` / `--raw-ch-b-id` 默认 2 / 3，DF776.348（FP #1/#2）是 1 / 3。
+- 只给 `--ttbin` 和 `--out` 时，延时由两路时间标签自动估计；估计不可信会直接拒绝运行，见下一节。
 
-- [CLI 参考](docs/CLI.md)
-- [方法](docs/METHOD.md)
-- [工作流](docs/WORKFLOWS.md)
-- [输出格式](docs/OUTPUTS.md)
-- [数据格式](docs/DATA_CONTRACT.md)
-- [SVD/K 算法](docs/SCHMIDT_ANALYSIS.md)
-- [故障排除](docs/TROUBLESHOOTING.md)
-- [Token 摘要](docs/TOKEN_SUMMARY.md)
+## 自动延时与可信性
 
----
+自动估计（`tau_align_ps` 的来源优先级：显式 `--tau-align-ps` > 自动互相关 > `--peaks-csv` 最亮峰）：
 
-## 12. 版本
+1. 对搜索窗 `±tau_search_window_ps`（默认 25000 ps）内所有 A–B 配对统计 `Δt = t_B - t_A` 直方图（默认粗箱 20 ps）；
+2. 用宽度 `tau_smooth_ps`（默认 300 ps）的 boxcar 平滑，取最高峰。平滑会把窄峰变成平顶：对平顶的顶部区域取中心，只有单箱极大值才做抛物线插值；偶数长度平滑核的半箱偏移已在 `locate_histogram_peak` 中修正；
+3. 可信性只看**粗测峰**，必须在精修之前通过：
+   - 搜索窗内 A–B 总数 ≥ 5000（`MIN_TRUSTED_PAIRS`）；
+   - 粗测峰显著性 ≥ 5σ（`MIN_SIGNIFICANCE`）；
+   - 峰不在搜索窗边缘（`at_search_edge == False`）。
+4. 只有粗测通过后，才在粗测峰 ±`tau_refine_window_ps`（默认 300 ps）内用默认 2 ps 细分箱、环带背景中位数扣除、取该簇质心（可关 `--no-tau-refine`）。精修显著性 ≥5 时才采用精修位置；它只用于提高位置精度，**不能把一个不显著的粗测峰变成可信校准**。
+5. 不可信时 `resolve_tau_alignment()` 抛 `TauCalibrationError`，CLI 退出码 2，**不会写矩阵**。改用显式 `--tau-align-ps`、可靠的 `--peaks-csv`，或增加数据量/加宽搜索窗后重试。诊断写入 `raw_aligned_meta.json` 的 `tau_auto`（含 `trusted`、`untrusted_reasons`、粗测/精修峰位与显著性）。
 
-- `0.4.0` — `--peaks-csv` 改为可选；新增基于 `.ttbin` 时间标签互相关的自动延时
-  （粗测 + 细分箱质心精修、显著性/边缘诊断）；新增 `--auto-delay-range`；
-  修正 peaks CSV 最亮峰恰为 0 ps 时的误报；改进通道选择错误提示。本版本为 **JTI-only** 发布：
-  不含多峰拆分与额外诊断入口；上游 main 里那 4 个无法运行的 `examples/*.py` 已移除。
-  详见 [CHANGELOG.md](CHANGELOG.md)。
+多个高度 ≥ 最大值 98% 的平滑峰会记录在 `tau_auto.coarse.near_equal_candidates`；梳齿/多模数据里“哪一簇是真实延时”是模式选择，跨样本比较时建议固定显式 `--tau-align-ps`。
+
+应用前 `tau_align_ps` 会四舍五入为整数 ps。metadata 中 `tau_align_ps` 是**实际应用的整数**，`tau_align_ps_exact` 是原始/精修的精确值。
+
+### 显式 tau 与 peaks CSV
+
+- `--tau-align-ps -130`：最高优先级，跳过自动估计；小数如 `-23.6` 实际应用为 `-24`（metadata 会同时保留 exact）。
+- `--peaks-csv file.csv`：只在没有显式 tau、没有 `--tau-auto` 时使用；CSV 至少含 `delay_ps` 和 `counts` 两列，取有限正 `counts` 最大的那一行的 `delay_ps`。纯 `delay_ps,counts` 的延时直方图 CSV 也可以直接用。显式 tau / `--tau-auto` 会短路该文件检查。
+- 给了 `--peaks-csv` 但仍想比较自动估计：加 `--tau-auto`。
+
+### residual 延时窗
+
+- 显式窗口：`--delay-min-ps` 和 `--delay-max-ps` 必须同时给。
+- 半宽简写：`--delay-window-ps W` 给出 `中心±W`。
+- 都不给时：中心 0 ps，半宽 `dimensions * binwidth_ps // 2 - guard_bins * binwidth_ps`。
+- `--auto-delay-range`：用同样的可信性门槛探测残余峰；可信才把窗中心移到实测残余峰，否则告警并保持中心 0 ps。给了显式 min/max 时该选项不改变窗口（但显式窗口本身不被拒绝）。窗口宽度 ≥ frame period 时会告警，跨帧剔除会很多。
+
+## 主要参数
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--ttbin` / `--out` | 必填 | `.1.ttbin` 数据分片 / 输出目录 |
+| `--peaks-csv` | 无 | `delay_ps`、`counts` 峰表（可选） |
+| `--tau-align-ps` | 无 | 显式全局 B 延时（ps），优先级最高 |
+| `--tau-auto` | 关 | 强制用互相关（忽略 peaks CSV） |
+| `--tau-search-window-ps` | 25000 | 互相关搜索半窗（ps） |
+| `--tau-coarse-bin-ps` | 20 | 粗测直方图分箱（ps） |
+| `--tau-smooth-ps` | 300 | 粗测 boxcar 平滑宽度（ps） |
+| `--tau-refine` / `--no-tau-refine` | 开 | 是否做局部质心精修 |
+| `--tau-refine-window-ps` / `--tau-refine-bin-ps` | 300 / 2 | 精修半窗 / 细分箱（ps） |
+| `--raw-ch-a-id` / `--raw-ch-b-id` | 2 / 3 | TimeTagger 逻辑通道号 |
+| `--binwidth-ps` | 20 | JTI bin 宽度（ps） |
+| `--dimensions` | 128 | JTI 维度 `N`；frame period `= N × binwidth` |
+| `--guard-bins` | 2 | 帧边缘保护 bin 数 |
+| `--frame-origin-ps` | 0 | 帧原点（整数 ps） |
+| `--delay-min-ps` / `--delay-max-ps` | 自动 | residual 延时窗上下界（ps） |
+| `--delay-window-ps` | 无 | 半宽简写 |
+| `--auto-delay-range` | 关 | 将窗中心移到可信的实测残余峰 |
+| `--max-events` | 无 | 最多读取的原始文件记录数（试跑用） |
+| `--chunk-size` | 50000 | 流式配对的每块 A 事件数 |
+| `--compute-svd` | 关 | 计算 K/purity 并写 `summary.csv` |
+
+完整帮助以 `jti-raw-aligned --help` 为准。非法几何参数（如 0 宽度、负 guard、同通道号）和非法窗口会在计算前给出明确错误。
+
+## 输出
+
+输出目录包含：
+
+| 文件 | 内容 |
+|---|---|
+| `H_raw_aligned.csv` | 矩阵 CSV，第一行/第一列为 bin 索引 `i`,`j`；`H[i,j]` 中 `i`=A 通道时间箱（行），`j`=B 通道时间箱（列） |
+| `H_raw_aligned.npz` | `jti_counts`、`dimension`、`bin_width_ps`、`frame_origin_ps`、`tau_align_ps`（实际应用整数）、`delay_min_ps`、`delay_max_ps`、`guard_bins` |
+| `H_raw_aligned.png` | viridis 热图，lower origin，x 轴为 B bin 索引（列 j），y 轴为 A bin 索引（行 i） |
+| `residual_tau_histogram.csv` | 配对后的 residual delay（A–B 修正后）直方图：`residual_tau_ps`, `counts`；与 JTI 同 bin width，统计到 `delay_max` 为止 |
+| `residual_tau_histogram.png` | 同上，标注 `residual_tau = 0` |
+| `raw_aligned_meta.json` | 完整、严格 JSON 的 metadata（无 `NaN`/`Infinity`） |
+| `summary.csv` | 只有 `--compute-svd` 时写出；未请求时会删除同目录旧文件 |
+| `_tag_cache/tags_cache_ch{A}_ch{B}.npz` | 解析后的 A/B 时间标签缓存（可删，下次自动重建） |
+
+metadata 的常用字段：
+
+- `tau_align_ps`（实际应用整数）、`tau_align_ps_exact`（原始/精修精确值）、`tau_align_source`（`explicit` / `auto_correlation` / `brightest_peak`）、`tau_auto`；
+- `delay_min_ps`、`delay_max_ps`、`delay_span_ps`、`delay_span_exceeds_frame_period`、`delay_span_warning`、`delay_window_center_ps`、`delay_range_auto_centered`；
+- `frame_origin_ps`、`binwidth_ps`、`dimension`、`frame_period_ps`、`guard_bins`；
+- 计数守恒：`accepted_pairs_input = retained_in_jti + cross_frame_rejected + edge_rejected + invalid_bin`，`count_balance_error` 应为 0；
+- 对角线诊断：`weighted_mean_diag_offset_ps`、`weighted_std_diag_offset_ps`、`max_diag_offset_ps` 及对应 bins 版本；
+- `--compute-svd` 时追加 `K_raw_aligned`、`purity`、`n_singular_values`、`singular_values`、`lambda_weights`、`lambda1/2/3`、`lambda5_cumsum`、`lambda10_cumsum`。空矩阵（无计数）的这些指标记为 JSON `null` / 空列表，不会产生非标准 JSON。
+
+缓存 key = ttbin 绝对路径 + 文件大小 + mtime_ns + 通道号 + `--max-events`；缓存读取或写入异常时会安全重建。`--tau-*`、`--delay-*`、`--binwidth-ps` 等参数不会让缓存失效，换 `--out`、通道或 `--max-events` 会重新解析。
+
+## 算法与指标
+
+- 全局修正：`t_B_corr = t_B - tau_align_ps`。
+- residual：`residual_tau = t_B_corr - t_A`；只保留 `delay_min_ps <= residual_tau <= delay_max_ps` 的有序 A–B 配对（不去重）。
+- 帧坐标：`u = t - frame_origin_ps`，`frame = floor(u / frame_period_ps)`，`x = u - frame * frame_period_ps`；只保留同帧配对，且 `guard_ps <= x_A, x_B < frame_period_ps - guard_ps`，其中 `guard_ps = guard_bins × binwidth_ps`。
+- 累加：`i = floor(x_A / binwidth_ps)`，`j = floor(x_B / binwidth_ps)`，`H[i,j] += 1`，得到绝对计数。
+- `K`：`P = H / sum(H)`，`A = sqrt(P)`，对 `A` 做 SVD 得奇异值 `s`（丢弃 `<=1e-12`），`lambda = s² / sum(s²)`，`purity = sum(lambda²)`，`K = 1 / purity`。`K` 依赖 bin 宽度、维度和噪声/背景，跨 bin 配置不可直接比较。
+
+## 代码结构
+
+```
+pyproject.toml
+src/jti_extract/
+  __init__.py          版本导出
+  __main__.py          python -m jti_extract 入口
+  _version.py          唯一版本号来源
+  cli/raw_aligned.py   参数解析、校验、退出码和主入口
+  pipeline.py          一次提取的流程编排与 metadata 组装
+  ttbin.py             .ttbin 读取与 npz 缓存
+  tau.py               延时互相关、精修与可信性门槛
+  jti.py               JTI 矩阵构造、对角线诊断、K 指标
+  outputs.py           CSV/NPZ/PNG/JSON 写出
+tests/
+  test_tau.py          延时估计、可信门槛、优先级
+  test_jti.py          矩阵/计数守恒/诊断/指标
+  test_pipeline.py     主流程端到端与输出契约
+  test_ttbin.py        缓存边界
+  test_cli.py          参数与校验
+```
+
+旧版 `archived/`、`docs/`、旧模式脚本和兼容包装已移除；需要历史实现时从 git 历史取。实现保持单向依赖：`cli → pipeline → {ttbin, tau, jti, outputs}`，各数据模块之间不互相依赖业务层。

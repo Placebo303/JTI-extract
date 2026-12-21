@@ -1,4 +1,4 @@
-"""JTI extraction and diagnostics toolkit."""
+"""Raw-aligned joint time-intensity extraction from TimeTagger .ttbin files."""
 
 from ._version import __version__
 

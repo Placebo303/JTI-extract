@@ -1,40 +1,34 @@
+# Python build/test caches
 __pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
-.pytest_tmp/
-pytest-cache-files-*/
-tests/_work/
-tests/_tmp*/
+*.py[cod]
+*.egg-info/
 .venv/
 build/
 dist/
-*.egg-info/
+.pytest_cache/
+.pytest_tmp/
+.ruff_cache/
+pytest-cache-files-*/
+.ipynb_checkpoints/
+tests/_work/
+tests/_tmp*/
 
-# Node.js tooling (node_modules is a junction to an external AI/runtime cache here)
+# Local dependencies and raw data
 node_modules/
-
-# Raw data and large outputs
 *.ttbin
 *.npz
 *.png
 *.csv
-
+*.zip
+debug/
+tmp/
+outputs/
 results/**
 !results/
 !results/.gitkeep
 
-!tests/fixtures/*.npz
-!tests/fixtures/*.csv
-!examples/tiny_run/expected_outputs/**
-!docs/reports/**
-
-# Output directories
-outputs/
-debug/
-tmp/
-*.zip
-.DS_Store
-
-# Jupyter
-.ipynb_checkpoints/
+# Local, data-specific analysis scratch (not part of the package)
+/jti_results_*/
+/compute_jsi775.py
+/inspect_jsi775.mjs
+/scripts/run_df776_dual_cavity.py

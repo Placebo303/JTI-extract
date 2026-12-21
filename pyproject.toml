@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jti-extract"
-version = "0.4.0"
+dynamic = ["version"]
 description = "Raw-aligned JTI extraction from TimeTagger .ttbin data with automatic delay calibration."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -15,14 +15,17 @@ dependencies = ["numpy"]
 [project.optional-dependencies]
 plotting = ["matplotlib"]
 dev = ["pytest"]
-# Swabian TimeTagger Python bindings are distributed with Swabian software,
-# not reliably installable from PyPI. See docs/TROUBLESHOOTING.md.
+# Swabian TimeTagger Python bindings come with the TimeTagger installation,
+# not PyPI; see README.md for the environment setup.
 
 [project.scripts]
 jti-raw-aligned = "jti_extract.cli.raw_aligned:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "jti_extract._version.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
